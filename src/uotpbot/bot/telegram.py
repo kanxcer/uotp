@@ -387,33 +387,6 @@ def attach_force_sub_checks(ui, token: str) -> None:
     ui.chat_member_fn = member
 
 
-def attach_clone_liveness(ui, router, token: str) -> None:
-    """Live getMe / getChat probes so deleted clones drop off the admin list."""
-    if not token:
-        return
-    from ..whitelabel import verify_bot_token
-
-    def bot_alive(tok: str):
-        return verify_bot_token(tok)
-
-    def owner_alive(oid: str):
-        try:
-            cid = int(str(oid))
-        except (TypeError, ValueError):
-            return True, "ok"
-        ok, body = _bot_api(token, "getChat", {"chat_id": cid})
-        if ok:
-            return True, "ok"
-        return False, str((body or {}).get("description") or "getChat failed")
-
-    if ui is not None:
-        ui.clone_alive_fn = bot_alive
-        ui.clone_owner_alive_fn = owner_alive
-    if router is not None:
-        router.clone_alive_fn = bot_alive
-        router.clone_owner_alive_fn = owner_alive
-
-
 class TelegramFrontend:
     """Bridges python-telegram-bot updates to the UI and command router."""
 
@@ -440,7 +413,6 @@ class TelegramFrontend:
         )
         if bot_token:
             attach_force_sub_checks(self.ui, bot_token)
-            attach_clone_liveness(self.ui, self.router, bot_token)
         # /buy (typed) and button buys must agree on maintenance mode:
         # the flag lives in the UI's store; the router just consults it.
         self.router.maintenance_fn = self.ui.maintenance_on
@@ -532,7 +504,20 @@ class TelegramFrontend:
         data = query.data or ""
         message = getattr(query, "message", None)
         if data.startswith("cb:"):
-            reply = self.router.handle_callback(user_id, data)
+            # Off the event loop: My bots / create-flow must never block the
+            # Telegram pulse. A stalled loop (>90s) exits the process.
+            try:
+                reply = await _run_offloop(self.router.handle_callback, user_id, data)
+            except Exception:  # noqa: BLE001 - never freeze a tap
+                log.exception("createbot callback failed")
+                await query.answer()
+                if message is not None:
+                    await self._safe_edit_text(
+                        message,
+                        "⚠️ Something went wrong opening that screen. Please "
+                        "tap again — nothing was charged.",
+                    )
+                return
             if message is not None:
                 await self._safe_edit(message, reply)
             # Answer with NO text so no toast popup appears. Telegram still

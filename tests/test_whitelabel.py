@@ -1444,6 +1444,16 @@ def test_build_from_settings_registers_callback_handler(monkeypatch):
     )
 
 
+def test_createbot_callbacks_run_off_the_event_loop():
+    """My bots used to getMe every clone on the asyncio loop; 90s stall
+    watchdog then killed the process (looked like a crash)."""
+    import inspect
+    from uotpbot.bot import telegram as tg
+    src = inspect.getsource(tg.TelegramFrontend.on_callback)
+    assert "_run_offloop" in src
+    assert "handle_callback" in src
+
+
 def test_on_callback_edits_message_and_answers_query():
     import asyncio
     from unittest.mock import AsyncMock, MagicMock

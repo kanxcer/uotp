@@ -532,6 +532,17 @@ def _serve(settings: Settings) -> int:
             log.error(
                 "sub-bot pollers are not running: %s", subbots.manager.errors()
             )
+            try:
+                from .whitelabel import prune_dead_clones
+                gone = prune_dead_clones(
+                    subbots.registry,
+                    errors=subbots.manager.errors(),
+                    stop_fn=subbots.manager.stop,
+                )
+                if gone:
+                    log.info("removed %d dead clone(s) at boot", len(gone))
+            except Exception:  # noqa: BLE001 - never block serve
+                log.exception("boot prune of dead clones failed")
         log.info("white-label: %d of %d sub-bot poller(s) alive", len(live), len(started))
 
     from .bot.telegram import telegram_loop_age
