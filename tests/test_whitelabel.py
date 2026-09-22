@@ -43,6 +43,9 @@ from uotpbot.whitelabel import (
     SubBotMode,
     SubBotRegistry,
     WhiteLabelError,
+    is_dead_clone_error,
+    prune_dead_clones,
+    prune_router_clones,
     validate_bot_token,
 )
 
@@ -406,8 +409,11 @@ def test_clone_profile_copy_fits_telegram_limits_and_names_main_bot():
     assert len(desc) <= 512
     assert "@ycotpbot" in about
     assert "YC OTP" in about
+    assert "Social boost" in about
     assert "YC OTP" in desc
     assert "@ycotpbot" in desc
+    assert "Social boost" in desc
+    assert "Instagram" in desc and "YouTube" in desc
     assert "1,000+" in desc
     assert "20 min" in desc
     assert "Telegram" in desc and "WhatsApp" in desc
@@ -647,10 +653,128 @@ def test_a_crashing_poller_is_recorded_and_does_not_take_the_process_down():
                           lambda sb, r: r.run)
     mgr.start(bot.id)
     deadline = time.time() + 2
-    while not mgr.errors() and time.time() < deadline:
+    while (not mgr.errors() or mgr.running()) and time.time() < deadline:
         time.sleep(0.01)
     assert "token revoked" in mgr.errors()[bot.id]
     assert mgr.running() == []
+    deadline = time.time() + 2
+    while reg.find(bot.id) is not None and time.time() < deadline:
+        time.sleep(0.01)
+    assert reg.find(bot.id) is None
+
+
+def test_conflict_poller_is_not_deleted_from_the_registry():
+    """Another getUpdates is fatal to poll, but the clone still exists."""
+    class _Conflict:
+        def run(self):
+            raise RuntimeError("Conflict: terminated by other getUpdates request")
+
+    reg = SubBotRegistry()
+    bot = reg.add(SubBot(owner_id="u1", bot_token=GOOD_TOKEN,
+                         mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE))
+    mgr = MultiBotManager(reg, lambda sb: _Conflict(), lambda sb, r: r.run)
+    mgr.start(bot.id)
+    deadline = time.time() + 2
+    while not mgr.errors() and time.time() < deadline:
+        time.sleep(0.01)
+    assert "conflict" in mgr.errors()[bot.id].lower()
+    assert reg.find(bot.id) is not None
+    mgr.stop_all()
+
+
+def test_prune_dead_clones_drops_revoked_bots_not_timeouts():
+    reg = SubBotRegistry()
+    dead = reg.add(SubBot(owner_id="u1", bot_token=GOOD_TOKEN,
+                          mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+                          bot_username="DeadClone"))
+    live = reg.add(SubBot(owner_id="u2", bot_token=GOOD_TOKEN_2,
+                          mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+                          bot_username="LiveClone"))
+    removed = prune_dead_clones(
+        reg,
+        errors={dead.id: "Unauthorized"},
+        check_bot=lambda tok: (
+            (False, "TimeoutError: timed out") if tok == GOOD_TOKEN_2 else (True, "ok")
+        ),
+    )
+    assert [b.id for b in removed] == [dead.id]
+    assert reg.find(dead.id) is None
+    assert reg.find(live.id) is not None
+    assert is_dead_clone_error("Conflict: terminated") is False
+
+
+def test_prune_dead_clones_drops_all_bots_when_owner_account_is_deleted():
+    reg = SubBotRegistry()
+    a = reg.add(SubBot(owner_id="gone-user", bot_token=GOOD_TOKEN,
+                       mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE))
+    b = reg.add(SubBot(owner_id="gone-user", bot_token=GOOD_TOKEN_2,
+                       mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE))
+    other = SubBot(
+        owner_id="still-here",
+        bot_token="111111111:AAF1111111110abcdefghijklmnopqrstuvw",
+        mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+    )
+    reg.add(other)
+    removed = prune_dead_clones(
+        reg,
+        check_owner=lambda oid: (
+            (False, "Forbidden: user is deactivated")
+            if oid == "gone-user" else (True, "ok")
+        ),
+    )
+    assert {x.id for x in removed} == {a.id, b.id}
+    assert reg.find(a.id) is None
+    assert reg.find(other.id) is not None
+
+
+def test_admin_clone_list_hides_deleted_bots():
+    from uotpbot.bot.commands import CommandRouter
+    from uotpbot.bot.ui import MenuUI
+    from uotpbot.wallets import SqliteWallets
+
+    catalog = Catalog({
+        "blinkit": ServiceCost(
+            "blinkit", "Blinkit", "food", INR(10),
+            Decimal("0.94"), Decimal("0.04"), Decimal("0.95"),
+        ),
+    }, (WalletPack("Pro", INR(1000), INR(1150)),))
+    ledger = Ledger()
+    pricer = Pricer(catalog)
+    engine = BotEngine(
+        catalog, MockProvider({"blinkit": INR(10)}, balance=INR(5000), seed=3),
+        ledger, pricer, config=EngineConfig(),
+    )
+    store = SqliteWallets(":memory:")
+    registry = SubBotRegistry()
+    gone = registry.add(SubBot(
+        owner_id="ownerA", bot_token=GOOD_TOKEN,
+        mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+        bot_username="GoneClone",
+    ))
+    stay = registry.add(SubBot(
+        owner_id="ownerB", bot_token=GOOD_TOKEN_2,
+        mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+        bot_username="StayClone",
+    ))
+    router = CommandRouter(
+        engine, catalog, pricer, ledger, owner_id="platform-owner",
+        wallets=store, subbots=registry, platform_fee=DEFAULT_PLATFORM_FEE,
+    )
+    router.clone_alive_fn = lambda tok: (
+        (False, "Unauthorized") if tok == GOOD_TOKEN else (True, "ok")
+    )
+    ui = MenuUI(router)
+    try:
+        listing = ui.button("platform-owner", "a:cl")
+        assert listing.ok
+        assert "@StayClone" in listing.text
+        assert "@GoneClone" not in listing.text
+        assert registry.find(gone.id) is None
+        assert registry.find(stay.id) is not None
+        mine = router.handle("ownerA", "/mybots")
+        assert "no bots" in mine.text.lower()
+    finally:
+        ledger.close()
 
 
 def test_a_bad_router_factory_does_not_stop_the_other_bots():

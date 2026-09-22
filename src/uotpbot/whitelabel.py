@@ -61,6 +61,10 @@ __all__ = [
     "DEFAULT_PLATFORM_FEE",
     "API_SIGNUP_URL",
     "validate_bot_token",
+    "is_dead_clone_error",
+    "is_deactivated_user_error",
+    "prune_dead_clones",
+    "prune_router_clones",
     "SCHEMA",
 ]
 
@@ -663,6 +667,16 @@ class MultiBotManager:
                 self._errors[bot_id] = f"{type(exc).__name__}: {exc}"
                 if _fatal_poller_error(exc):
                     log.error("sub-bot %s poller fatal: %s", bot_id, exc)
+                    if is_dead_clone_error(str(exc)):
+                        try:
+                            self.registry.delete(bot_id)
+                            log.info(
+                                "removed dead clone %s from the registry "
+                                "(bot deleted or token revoked)",
+                                bot_id,
+                            )
+                        except Exception:  # noqa: BLE001
+                            log.exception("could not remove dead clone %s", bot_id)
                     return
                 log.exception(
                     "sub-bot %s poller crashed; restarting in %ss",
@@ -677,4 +691,127 @@ def _fatal_poller_error(exc: BaseException) -> bool:
     blob = f"{type(exc).__name__} {exc}".lower()
     return any(s in blob for s in (
         "unauthorized", "invalid token", "token revoked", "401", "conflict",
+        "bot was deleted", "bot deleted",
     ))
+
+
+def is_dead_clone_error(reason: str) -> bool:
+    """True when the clone bot itself is gone (token revoked / BotFather delete).
+
+    Conflict (another getUpdates) is fatal for polling but the bot still exists
+    — do not drop it from the admin list.
+    """
+    blob = (reason or "").lower()
+    if "conflict" in blob:
+        return False
+    return any(s in blob for s in (
+        "unauthorized", "invalid token", "token revoked", "401",
+        "bot was deleted", "bot deleted",
+    ))
+
+
+def is_deactivated_user_error(reason: str) -> bool:
+    """True when Telegram says the clone owner's account was deleted."""
+    blob = (reason or "").lower()
+    return any(s in blob for s in (
+        "user is deactivated", "user deactivated", "account was deleted",
+        "account is deleted",
+    ))
+
+
+def prune_dead_clones(
+    registry,
+    *,
+    errors: Optional[dict] = None,
+    check_bot=None,
+    check_owner=None,
+    stop_fn=None,
+) -> list:
+    """Remove clones whose Telegram bot is gone, or whose owner account is gone.
+
+    ``check_bot(token) -> (ok, reason)`` and ``check_owner(owner_id) -> (ok, reason)``
+    are optional. Network blips must NOT delete: only confirmed dead errors.
+    """
+    if registry is None:
+        return []
+    errors = dict(errors or {})
+    removed: list = []
+    dead_owners: set[str] = set()
+    try:
+        bots = list(registry.all_bots())
+    except Exception:  # noqa: BLE001
+        return []
+    if callable(check_owner):
+        seen: set[str] = set()
+        for bot in bots:
+            oid = str(getattr(bot, "owner_id", "") or "")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            try:
+                ok, reason = check_owner(oid)
+            except Exception as exc:  # noqa: BLE001 - never drop on a probe crash
+                ok, reason = True, str(exc)
+            if not ok and is_deactivated_user_error(str(reason)):
+                dead_owners.add(oid)
+    for bot in bots:
+        drop = str(getattr(bot, "owner_id", "") or "") in dead_owners
+        if not drop:
+            reason = str(errors.get(bot.id) or "")
+            drop = is_dead_clone_error(reason)
+        if not drop and callable(check_bot):
+            try:
+                ok, reason = check_bot(getattr(bot, "bot_token", "") or "")
+            except Exception:  # noqa: BLE001
+                ok, reason = True, ""
+            if not ok and is_dead_clone_error(str(reason)):
+                drop = True
+        if not drop:
+            continue
+        if callable(stop_fn):
+            try:
+                stop_fn(bot.id)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            registry.delete(bot.id)
+        except Exception:  # noqa: BLE001
+            continue
+        removed.append(bot)
+    return removed
+
+
+def prune_router_clones(router) -> list:
+    """Drop dead clones using the router's registry, manager, and live checkers."""
+    registry = getattr(router, "subbots", None)
+    if registry is None:
+        return []
+    mgr = getattr(router, "subbot_manager", None)
+    errors: dict = {}
+    if mgr is not None:
+        try:
+            errors = dict(getattr(mgr, "errors", lambda: {})() or {})
+        except Exception:  # noqa: BLE001
+            errors = {}
+
+    def stop_fn(bot_id: str) -> None:
+        if mgr is None:
+            return
+        stop = getattr(mgr, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            try:
+                stop(bot_id, timeout=1.0)
+            except TypeError:
+                stop(bot_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return prune_dead_clones(
+        registry,
+        errors=errors,
+        check_bot=getattr(router, "clone_alive_fn", None),
+        check_owner=getattr(router, "clone_owner_alive_fn", None),
+        stop_fn=stop_fn if mgr is not None else None,
+    )

@@ -2946,6 +2946,11 @@ class MenuUI:
                 "Clone-bots aren't enabled on this deployment.",
                 ok=False, rows=((("◀️ Owner panel", "a"),),),
             )
+        try:
+            from ..whitelabel import prune_router_clones
+            prune_router_clones(self.router)
+        except Exception:  # noqa: BLE001 - listing still works
+            pass
         lister = getattr(registry, "all_bots", None) or getattr(registry, "all_active", None)
         try:
             bots = list(lister()) if callable(lister) else []

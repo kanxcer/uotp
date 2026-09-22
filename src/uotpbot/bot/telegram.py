@@ -387,6 +387,33 @@ def attach_force_sub_checks(ui, token: str) -> None:
     ui.chat_member_fn = member
 
 
+def attach_clone_liveness(ui, router, token: str) -> None:
+    """Live getMe / getChat probes so deleted clones drop off the admin list."""
+    if not token:
+        return
+    from ..whitelabel import verify_bot_token
+
+    def bot_alive(tok: str):
+        return verify_bot_token(tok)
+
+    def owner_alive(oid: str):
+        try:
+            cid = int(str(oid))
+        except (TypeError, ValueError):
+            return True, "ok"
+        ok, body = _bot_api(token, "getChat", {"chat_id": cid})
+        if ok:
+            return True, "ok"
+        return False, str((body or {}).get("description") or "getChat failed")
+
+    if ui is not None:
+        ui.clone_alive_fn = bot_alive
+        ui.clone_owner_alive_fn = owner_alive
+    if router is not None:
+        router.clone_alive_fn = bot_alive
+        router.clone_owner_alive_fn = owner_alive
+
+
 class TelegramFrontend:
     """Bridges python-telegram-bot updates to the UI and command router."""
 
@@ -413,6 +440,7 @@ class TelegramFrontend:
         )
         if bot_token:
             attach_force_sub_checks(self.ui, bot_token)
+            attach_clone_liveness(self.ui, self.router, bot_token)
         # /buy (typed) and button buys must agree on maintenance mode:
         # the flag lives in the UI's store; the router just consults it.
         self.router.maintenance_fn = self.ui.maintenance_on
@@ -760,11 +788,6 @@ class TelegramFrontend:
                 return
             chat_id = getattr(getattr(sent, "chat", None), "id", None)
             message_id = getattr(sent, "message_id", None)
-            if chat_id is None or message_id is None:
-                log.warning("QR sent for %s but reply_photo returned no chat/message id",
-                            order_id)
-                return
-            self.ui.remember_fg_message(order_id, chat_)
             if chat_id is None or message_id is None:
                 log.warning("QR sent for %s but reply_photo returned no chat/message id",
                             order_id)

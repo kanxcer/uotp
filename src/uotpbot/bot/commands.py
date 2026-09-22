@@ -1467,6 +1467,11 @@ class CommandRouter:
 
     def cmd_mybots(self, user_id: str, args: list[str]) -> Reply:
         assert self.subbots is not None
+        try:
+            from ..whitelabel import prune_router_clones
+            prune_router_clones(self)
+        except Exception:  # noqa: BLE001 - listing still works
+            pass
         bots = self.subbots.for_owner(user_id)
         if not bots:
             return Reply(

@@ -90,7 +90,9 @@ def clone_about(main_username: str = "") -> str:
     """Telegram About (setMyShortDescription). Plain text, ≤120 chars."""
     handle = clone_handle(main_username)
     powered = f" Powered by {handle}." if handle else ""
-    text = f"YC OTP · Real 🇮🇳 SIMs · 1,000+ apps · OTP in seconds.{powered}".strip()
+    text = (
+        f"YC OTP · India numbers + Social boost · Real SIMs · Instant OTP.{powered}"
+    ).strip()
     return text[:ABOUT_MAX]
 
 
@@ -99,13 +101,12 @@ def clone_description(main_username: str = "") -> str:
     handle = clone_handle(main_username)
     powered = f"Powered by {handle}. " if handle else ""
     text = (
-        "YC OTP — Get a real 🇮🇳 Indian number. OTP in seconds.\n\n"
-        "1,000+ apps — Telegram, WhatsApp, Uber, Blinkit, Zomato, every "
-        "service you use. Real Indian SIMs.\n\n"
-        "Tap. See the price. Pay. Done. No hidden fees, no sign-up, no papers.\n\n"
-        "Number stays live 20 minutes — as many OTPs as you need until it "
-        "expires. No OTP? Instant auto-refund.\n\n"
-        "Recharge once, buy anytime. Refunds land in your wallet immediately.\n\n"
+        "YC OTP — India virtual numbers + Social boost.\n\n"
+        "OTP: Real 🇮🇳 SIMs for WhatsApp, Telegram, Uber, Blinkit, Zomato "
+        "and 1,000+ apps. Live 20 min. No OTP? Instant auto-refund.\n\n"
+        "Social boost: Instagram followers, Telegram members, YouTube views "
+        "and likes. Same wallet.\n\n"
+        "Tap. See the price. Pay. Done.\n\n"
         f"{powered}Send /start. Need help? Tap Support."
     )
     return text[:DESCRIPTION_MAX]
