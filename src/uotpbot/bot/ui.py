@@ -3022,13 +3022,11 @@ class MenuUI:
             )
             row: list[tuple[str, str]] = [
                 (f"👁 {handle or b.id[:8]}", f"a:cld:{b.id}"),
+                ("🗑 Delete", f"a:clx:{b.id}"),
             ]
             open_bot = self._tg_profile_url("", handle)
             if open_bot:
                 row.append(("🤖 Open", open_bot))
-            owner_url = self._tg_profile_url(b.owner_id)
-            if owner_url:
-                row.append(("👤 Owner", owner_url))
             rows.append(tuple(row))
         nav: list[tuple[str, str]] = []
         if page > 0:
@@ -3099,7 +3097,10 @@ class MenuUI:
         owner_url = self._tg_profile_url(bot.owner_id)
         if owner_url:
             crows.append((("👤 Open owner", owner_url),))
-        crows.append((("🔄 Restart", f"a:clr:{bot.id}"),))
+        crows.append((
+            ("🔄 Restart", f"a:clr:{bot.id}"),
+            ("🗑 Delete", f"a:clx:{bot.id}"),
+        ))
         crows.append((("◀️ Clone bots", "a:cl"), ("◀️ Owner panel", "a")))
         title = f"@{handle}" if handle else f"`{bot.id}`"
         handle_line = f"Bot: @{handle}\n" if handle else ""
@@ -3170,6 +3171,67 @@ class MenuUI:
                 + ".\n\n"
             )
         return Reply(head + detail.text, ok=ok, rows=detail.rows)
+
+    def clone_confirm_delete(self, user_id: str, bot_id: str) -> Reply:
+        """Platform owner: confirm deleting a clone."""
+        if not self.router._is_owner(user_id) or self._is_clone:
+            return Reply("Owner only.", ok=False)
+        registry = getattr(self.router, "subbots", None)
+        bot = registry.find(bot_id) if registry is not None else None
+        if bot is None:
+            return Reply(
+                "No clone with that id.",
+                ok=False, rows=((("◀️ Clone bots", "a:cl"),),),
+            )
+        handle = self._ensure_clone_username(bot)
+        shown = f"@{handle}" if handle else f"`{bot.id}`"
+        return Reply(
+            f"Delete clone {shown}?\n"
+            f"`{bot.id}` · owner `{bot.owner_id}`\n\n"
+            "It will stop immediately and leave the Clone bots list. "
+            "This cannot be undone.",
+            rows=(
+                (("🗑 Yes, delete", f"a:clok:{bot.id}"),
+                 ("✖️ Back", f"a:cld:{bot.id}")),
+            ),
+        )
+
+    def clone_delete(self, user_id: str, bot_id: str) -> Reply:
+        """Platform owner: stop a clone poller and drop it from the registry."""
+        if not self.router._is_owner(user_id) or self._is_clone:
+            return Reply("Owner only.", ok=False)
+        registry = getattr(self.router, "subbots", None)
+        bot = registry.find(bot_id) if registry is not None else None
+        if bot is None:
+            return Reply(
+                "No clone with that id.",
+                ok=False, rows=((("◀️ Clone bots", "a:cl"),),),
+            )
+        handle = self._ensure_clone_username(bot)
+        shown = f"@{handle}" if handle else f"`{bot.id}`"
+        mgr = getattr(self.router, "subbot_manager", None)
+        if mgr is not None:
+            stop = getattr(mgr, "stop", None)
+            if callable(stop):
+                try:
+                    try:
+                        stop(bot.id, timeout=2.0)
+                    except TypeError:
+                        stop(bot.id)
+                except Exception:  # noqa: BLE001
+                    log.exception("stop clone %s", bot.id)
+        try:
+            registry.delete(bot.id)
+        except Exception as exc:  # noqa: BLE001
+            return Reply(
+                f"Could not delete {shown}: {exc}",
+                ok=False, rows=((("◀️ Clone bots", "a:cl"),),),
+            )
+        listing = self.clones_screen(user_id, 0)
+        return Reply(
+            f"🗑 Deleted clone {shown}.\n\n" + listing.text,
+            rows=listing.rows,
+        )
 
     def _clone_admin_panel(self, user_id: str) -> Reply:
         """Clone-owner admin: no money rails, no clone on/off, no FamGateway."""
@@ -3961,6 +4023,10 @@ class MenuUI:
                 return self.clone_detail(user_id, parts[2])
             if parts[1] == "clr":
                 return self.clone_restart(user_id, parts[2])
+            if parts[1] == "clx":
+                return self.clone_confirm_delete(user_id, parts[2])
+            if parts[1] == "clok":
+                return self.clone_delete(user_id, parts[2])
         if kind == "ax":
             # Admin-panel action button. Display-only actions run the owner
             # command and render its reply; input actions (credit/debit/ban/
@@ -4200,7 +4266,7 @@ class MenuUI:
         """True for platform-only admin tools that clone owners must not use."""
         if kind in {"ap", "ad", "apw", "adw"}:
             return True
-        if kind == "a" and len(parts) >= 2 and parts[1] in {"t", "qr", "cb", "wd", "on", "cl", "cld", "clr", "uc", "ucoff", "smm", "ref", "reftog", "upost"}:
+        if kind == "a" and len(parts) >= 2 and parts[1] in {"t", "qr", "cb", "wd", "on", "cl", "cld", "clr", "clx", "clok", "uc", "ucoff", "smm", "ref", "reftog", "upost"}:
             return True
         if kind == "ax" and len(parts) >= 2 and parts[1] in {
             "credit", "debit", "fg", "upi", "sunkcost", "provider", "metrics",

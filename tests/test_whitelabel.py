@@ -701,6 +701,9 @@ def test_prune_dead_clones_drops_revoked_bots_not_timeouts():
     assert reg.find(dead.id) is None
     assert reg.find(live.id) is not None
     assert is_dead_clone_error("Conflict: terminated") is False
+    assert is_dead_clone_error(
+        "InvalidToken: The token `123:AAFxxx` was rejected by the server."
+    ) is True
 
 
 def test_prune_dead_clones_drops_all_bots_when_owner_account_is_deleted():

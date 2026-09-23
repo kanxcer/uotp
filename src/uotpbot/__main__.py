@@ -521,6 +521,22 @@ def _serve(settings: Settings) -> int:
             log.info("sub-bot %s poller started", bot.id)
 
         main_router.on_bot_created = _on_created
+        # One-shot: 17 clone pollers were taking the process down. Drop the
+        # 9 newest clones *before* start_all so this boot never launches them.
+        try:
+            from .wallets import claim_kv
+            from .whitelabel import delete_newest_clones
+            if claim_kv(wallets, "trim_newest_clones_v1"):
+                gone = delete_newest_clones(
+                    subbots.registry, 9, stop_fn=subbots.manager.stop,
+                )
+                log.info(
+                    "trimmed %d newest clone(s) before start: %s",
+                    len(gone),
+                    ",".join(getattr(b, "bot_username", "") or b.id[:8] for b in gone) or "-",
+                )
+        except Exception:  # noqa: BLE001 - never block serve
+            log.exception("clone trim at boot failed")
         started = subbots.manager.start_all()
         log.info("white-label: %d sub-bot(s) registered, started %d",
                  subbots.registry.count(), len(started))

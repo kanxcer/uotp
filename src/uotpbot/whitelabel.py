@@ -65,6 +65,7 @@ __all__ = [
     "is_deactivated_user_error",
     "prune_dead_clones",
     "prune_router_clones",
+    "delete_newest_clones",
     "SCHEMA",
 ]
 
@@ -690,8 +691,8 @@ def _fatal_poller_error(exc: BaseException) -> bool:
     """True when retrying would hammer Telegram (revoked token, conflict)."""
     blob = f"{type(exc).__name__} {exc}".lower()
     return any(s in blob for s in (
-        "unauthorized", "invalid token", "token revoked", "401", "conflict",
-        "bot was deleted", "bot deleted",
+        "unauthorized", "invalid token", "invalidtoken", "token revoked", "401",
+        "conflict", "bot was deleted", "bot deleted", "rejected by the server",
     ))
 
 
@@ -705,8 +706,8 @@ def is_dead_clone_error(reason: str) -> bool:
     if "conflict" in blob:
         return False
     return any(s in blob for s in (
-        "unauthorized", "invalid token", "token revoked", "401",
-        "bot was deleted", "bot deleted",
+        "unauthorized", "invalid token", "invalidtoken", "token revoked", "401",
+        "bot was deleted", "bot deleted", "rejected by the server",
     ))
 
 
@@ -815,3 +816,39 @@ def prune_router_clones(router) -> list:
         check_owner=getattr(router, "clone_owner_alive_fn", None),
         stop_fn=stop_fn if mgr is not None else None,
     )
+
+
+def delete_newest_clones(registry, n: int, *, stop_fn=None) -> list:
+    """Drop the ``n`` newest clone rows (``all_bots()`` is oldest-first).
+
+    Stops each poller first when ``stop_fn`` is given. Used as a one-shot
+    boot trim (claim a kv flag around the call so it never repeats).
+    """
+    if registry is None:
+        return []
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return []
+    if n <= 0:
+        return []
+    try:
+        bots = list(registry.all_bots())
+    except Exception:  # noqa: BLE001
+        return []
+    gone: list = []
+    for bot in bots[-n:]:
+        if callable(stop_fn):
+            try:
+                try:
+                    stop_fn(bot.id, timeout=1.0)
+                except TypeError:
+                    stop_fn(bot.id)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            registry.delete(bot.id)
+        except Exception:  # noqa: BLE001
+            continue
+        gone.append(bot)
+    return gone

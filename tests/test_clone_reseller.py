@@ -362,6 +362,8 @@ def test_main_admin_lists_every_clone_with_owner_and_stats():
         assert "38%" in detail.text
         assert a.bot_token not in detail.text
         assert "a:clr:" + a.id in {d for row in (detail.rows or ()) for _l, d in row}
+        assert "a:clx:" + a.id in {d for row in (listing.rows or ()) for _l, d in row}
+        assert "a:clx:" + a.id in {d for row in (detail.rows or ()) for _l, d in row}
         # A clone owner must not open this platform tool.
         clone_router = CommandRouter(
             engine, catalog, pricer, ledger, owner_id="ownerA",
@@ -691,4 +693,103 @@ def test_settle_payout_pings_clone_owner_on_clone_bot():
         assert "declined" in text.lower()
     finally:
         ledger.close()
+
+
+def test_platform_owner_can_delete_a_clone_from_admin():
+    catalog = Catalog({
+        "blinkit": ServiceCost(
+            "blinkit", "Blinkit", "food", INR(10),
+            Decimal("0.94"), Decimal("0.04"), Decimal("0.95"),
+        ),
+    }, (WalletPack("Pro", INR(1000), INR(1150)),))
+    ledger = Ledger()
+    pricer = Pricer(catalog)
+    engine = BotEngine(
+        catalog, MockProvider({"blinkit": INR(10)}, balance=INR(5000), seed=3),
+        ledger, pricer,
+    )
+    store = SqliteWallets(":memory:")
+    registry = SubBotRegistry()
+    clone = SubBot(
+        owner_id="ownerA", bot_token=GOOD_TOKEN,
+        mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+        reseller_rate=Decimal("0.38"), bot_username="DoomedClone",
+    )
+    registry.add(clone)
+    stopped = []
+
+    class _Mgr:
+        def running(self):
+            return [clone.id] if registry.find(clone.id) else []
+
+        def errors(self):
+            return {}
+
+        def stop(self, bot_id, timeout=10.0):
+            stopped.append(bot_id)
+            return True
+
+    router = CommandRouter(
+        engine, catalog, pricer, ledger, owner_id="platform-owner",
+        wallets=store, subbots=registry, platform_fee=DEFAULT_PLATFORM_FEE,
+        subbot_manager=_Mgr(),
+    )
+    ui = MenuUI(router)
+    ui.clone_username_fn = False
+    try:
+        stranger = ui.button("not-owner", f"a:clx:{clone.id}")
+        assert not stranger.ok
+        assert registry.find(clone.id) is not None
+        clone_router = CommandRouter(
+            engine, catalog, pricer, ledger, owner_id="ownerA",
+            wallets=ScopedWallets(store, "x"),
+            is_clone=True, clone_bot_id="x", platform_wallets=store,
+            subbots=registry, platform_fee=DEFAULT_PLATFORM_FEE,
+        )
+        clone_ui = MenuUI(clone_router)
+        clone_ui.clone_username_fn = False
+        blocked = clone_ui.button("ownerA", f"a:clx:{clone.id}")
+        assert not blocked.ok
+        assert "isn't on clone bots" in blocked.text.lower()
+        assert registry.find(clone.id) is not None
+        ask = ui.button("platform-owner", f"a:clx:{clone.id}")
+        assert ask.ok
+        assert "cannot be undone" in ask.text.lower()
+        assert f"a:clok:{clone.id}" in {d for row in (ask.rows or ()) for _l, d in row}
+        gone = ui.button("platform-owner", f"a:clok:{clone.id}")
+        assert gone.ok
+        assert "Deleted clone @DoomedClone" in gone.text
+        assert registry.find(clone.id) is None
+        assert stopped == [clone.id]
+        again = clone_ui.button("ownerA", f"a:clok:{clone.id}")
+        assert not again.ok
+    finally:
+        ledger.close()
+
+
+def test_delete_newest_clones_drops_latest_rows():
+    from uotpbot.whitelabel import delete_newest_clones
+    from uotpbot.wallets import claim_kv
+
+    registry = SubBotRegistry()
+    bots = []
+    for i in range(5):
+        bots.append(registry.add(SubBot(
+            owner_id=f"u{i}",
+            bot_token=f"{1000 + i}:AAF{'x' * 32}",
+            mode=SubBotMode.PLATFORM_API, fee=DEFAULT_PLATFORM_FEE,
+            created_at=f"2026-09-0{i + 1}T00:00:00+00:00",
+        )))
+    stopped = []
+    gone = delete_newest_clones(registry, 2, stop_fn=lambda bid, **k: stopped.append(bid))
+    assert [b.id for b in gone] == [bots[-2].id, bots[-1].id]
+    assert stopped == [bots[-2].id, bots[-1].id]
+    assert registry.count() == 3
+    assert registry.find(bots[0].id) is not None
+    store = SqliteWallets(":memory:")
+    assert claim_kv(store, "trim_newest_clones_v1")
+    assert not claim_kv(store, "trim_newest_clones_v1")
+    gone2 = delete_newest_clones(registry, 0)
+    assert gone2 == []
+    assert registry.count() == 3
 
