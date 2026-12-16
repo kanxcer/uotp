@@ -177,15 +177,9 @@ class DurableRefund:
         refund_id, inserted = self._claim(user_id, amount, order_token, reason,
                                           ledger_done=ledger_posted)
         if not inserted:
-            # A racing path already claimed this order's refund; it owns the
-            # credit. Report its state honestly, credit nothing here.
-            row = None
-            if self._store is not None and callable(getattr(self._store, "get_refund", None)):
-                try:
-                    row = self._store.get_refund(order_token)
-                except Exception:  # noqa: BLE001
-                    row = None
-            return (row is not None and row.status == "done"), ""
+            # The winning request may already have finished. Its success
+            # must not be reported as another credit by the losing caller.
+            return False, ""
         ok = refund_once(self.router, user_id, amount, order_token, reason)
         self._mark(refund_id, done=ok, error="" if ok else "first attempt failed")
         return ok, refund_id

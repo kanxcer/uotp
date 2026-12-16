@@ -229,3 +229,16 @@ def test_cancel_after_restart_refunds_the_real_gross():
     if router.refunds.pending_count():
         assert router.refunds.retry_all() >= 1
     assert wallets.balance(USER) == INR(100)
+
+
+def test_lost_refund_claim_reports_false_even_if_winner_already_finished(monkeypatch):
+    router, wallets, ledger = _router()
+    wallets.set_balance(USER, INR(60))
+    refunds = router.refunds
+    assert refunds.request(USER, INR(40), "tok-race", "cancel")[0]
+    # Simulate the second caller observing "pending" before the first caller
+    # finishes, then losing its insert after the first caller marks it done.
+    monkeypatch.setattr(refunds, "is_processed", lambda _: False)
+    assert refunds.request(USER, INR(40), "tok-race", "cancel") == (False, "")
+    assert wallets.balance(USER) == INR(100)
+    assert _refund_lines(ledger, "tok-race") == 1
