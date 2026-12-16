@@ -56,13 +56,9 @@ services:
         value: "0.45"
       - key: UOTP_BASE_URL
         value: https://uotp.store/api/stubs/handler_api.php
-      # Verified live 2026-09-02: country 0 passes validation, operator must
-      # be a numeric id >= 2; the provider then answered NO_CONNECTION (its
-      # own backend), which the app reports as provider-down, not a crash.
+      # India price catalogue. Use the operators in the packaged snapshot.
       - key: UOTP_PRICES_COUNTRY
-        value: "0"
-      - key: UOTP_PRICES_OPERATOR
-        value: "2"
+        value: "22"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_OWNER_ID
@@ -83,9 +79,7 @@ services:
       # tokens in plaintext is a standing compromise. Any long random string
       # works (a Fernet key is derived from it); e.g. `openssl rand -hex 32`.
       - key: SECRET_KEY
-        # value set below; REPLACE with your own `openssl rand -hex 32` before
-        # a public release, and never re-commit after rotation.
-        value: "c2d180e9dd0afcd867413840fcf2f57561c2e4bb75648cf0b8a2c393f9084934"
+        sync: false
       # --- HTTP surface ---------------------------------------------------
       # Shared secret for /metrics (P&L, wallet balances, order counters).
       # Empty (default) means /metrics is not exposed at all -- revenue

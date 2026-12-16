@@ -1624,27 +1624,14 @@ class MenuUI:
     # -- browsing ---------------------------------------------------------
     _PAGE = 16  # services per shop page (8 rows of 2)
 
-    def search(self, user_id: str, query: str) -> Optional[Reply]:
-        """Substring match over name+slug; None when nothing matched."""
-        q = query.strip().lower()
-        matches = [
-            s for s in self.catalog.services()
-            if q in s.slug.lower() or q in s.name.lower()
-        ]
-        if not matches:
+    def search(self, user_id: str, query: str, page: int = 0) -> Optional[Reply]:
+        """Use the same inventory and pagination as the catalogue."""
+        query = query.strip().lower()
+        if not query:
             return None
-        matches = matches[:12]
-        rows = [
-            tuple(
-                (f"{_emoji(s.slug)} {s.name} · {self.pricer.price(s).gross_price}",
-                 f"s:{s.slug}")
-                for s in matches[i:i + 2]
-            )
-            for i in range(0, len(matches), 2)
-        ]
-        rows.append((("🏠 Menu", "m"),))
-        near = f" (showing first {len(matches)})" if len(matches) == 12 else ""
-        return Reply(f"🔍 “{query}”{near}:", rows=tuple(rows))
+        if len(query.encode("utf-8")) > 54:
+            return Reply("Try a shorter service name.", rows=((("🛒 Browse", "l"),),))
+        return self.services_grid(user_id, page=page, query=query)
 
     # -- the menu tree ---------------------------------------------------
     def main_menu(self, user_id: str) -> Reply:
@@ -1684,7 +1671,8 @@ class MenuUI:
         )
 
     def services_grid(
-        self, user_id: str, category: Optional[str] = None, page: int = 0
+        self, user_id: str, category: Optional[str] = None, page: int = 0,
+        *, query: str = "",
     ) -> Reply:
         """Paginated tap-grid, price printed on each button.
 
@@ -1695,52 +1683,71 @@ class MenuUI:
         """
         all_services = [
             s for s in self.catalog.services()
-            if category is None or s.category == category
+            if (category is None or s.category == category)
+            and (not query or query in s.slug.lower() or query in s.name.lower())
         ]
-        serve = getattr(self.router.engine.provider, "can_serve", None)
-        if callable(serve):
-            all_services = [s for s in all_services if serve(s.slug)]
         if not all_services:
+            if query:
+                return self.main_menu(user_id)
             return Reply(
                 f"No services in {category or 'the catalogue'} right now.",
                 ok=False,
                 rows=((("🛒 Browse", "l"),),),
             )
+        # A published price is not a guarantee that the order API supports
+        # that service. Keep those entries discoverable but never quote them.
+        serve = getattr(self.router.engine.provider, "can_serve", None)
+        unavailable = {s.slug for s in all_services if callable(serve) and not serve(s.slug)}
+        if query:
+            all_services.sort(key=lambda s: (
+                query not in (s.slug.lower(), s.name.lower()), s.slug in unavailable,
+            ))
         pages = max(1, (len(all_services) + self._PAGE - 1) // self._PAGE)
         page = max(0, min(page, pages - 1))
         window = all_services[page * self._PAGE: (page + 1) * self._PAGE]
         rows: list[tuple[tuple[str, str], ...]] = []
         for i in range(0, len(window), 2):
             rows.append(tuple(
-                (f"{_emoji(s.slug)} {s.name} · {self.pricer.price(s).gross_price}",
+                (f"⏸ {s.name} · Unavailable" if s.slug in unavailable else
+                 f"{_emoji(s.slug)} {s.name} · {self.pricer.price(s).gross_price}",
                  f"s:{s.slug}")
                 for s in window[i:i + 2]
             ))
-        base = f"c:{category}" if category else "l"
+
+        def page_data(index: int) -> str:
+            if query:
+                return f"q:{index}:{query}"
+            return f"c:{category}:{index}" if category else f"l:{index}"
+
         nav: list[tuple[str, str]] = []
         if page > 0:
-            nav.append(("◀️ Prev", f"{base}:{page - 1}"))
+            nav.append(("◀️ Prev", page_data(page - 1)))
         nav.append((f"{page + 1}/{pages}", "nop"))
         if page < pages - 1:
-            nav.append(("Next ▶️", f"{base}:{page + 1}"))
+            nav.append(("Next ▶️", page_data(page + 1)))
         if pages > 1:
             rows.append(tuple(nav))
-        if category is None and page == 0:
+        if not query and category is None and page == 0:
             cats = sorted({s.category for s in self.catalog.services()})
             for i in range(0, len(cats), 4):
                 rows.append(tuple(
                     (f"{_CATEGORY_EMOJI.get(c, '📦')} {c}", f"c:{c}")
                     for c in cats[i:i + 4]
                 ))
-        rows.append((("🏠 Menu", "m"),))
-        title = (
-            f"🛒 All services ({len(all_services)})"
-            if category is None
-            else f"{_CATEGORY_EMOJI.get(category, '📦')} {category.title()} ({len(all_services)})"
-        )
+        if query or category:
+            rows.append((("🛒 All services", "l"), ("🏠 Menu", "m")))
+        else:
+            rows.append((("🏠 Menu", "m"),))
+        title = "🛒 All services"
+        if query:
+            title = f"🔍 “{query}”"
+        elif category:
+            title = f"{_CATEGORY_EMOJI.get(category, '📦')} {category.title()}"
+        summary = f"{title} ({len(all_services)})"
+        if unavailable:
+            summary += f" · {len(unavailable)} unavailable"
         return Reply(
-            f"{title}\n\nPrice on each button is final "
-            "— or just type a name (e.g. zomato) to search:",
+            f"{summary}\n\nType a name to search or tap a service for details.",
             rows=tuple(rows),
         )
 
@@ -1763,7 +1770,7 @@ class MenuUI:
         options = self.catalog.servers_for(slug)
 
         serve = getattr(self.router.engine.provider, "can_serve", None)
-        if callable(serve) and not serve(slug) and not self.router._is_owner(user_id):
+        if callable(serve) and not serve(slug):
             return Reply(
                 f"😔 {cost.name} numbers are temporarily unavailable from our "
                 "supplier — this one isn't listed as buyable, so you never pay "
@@ -4094,6 +4101,8 @@ class MenuUI:
                 Reply(f"⭐ {name} {tiny} your favourites.", rows=((("⭐ Favourites", "fav"),),)),
                 back_data="fav", back_label="⭐ Favourites",
             )
+        if kind == "q" and len(parts) >= 3:
+            return self.search(user_id, ":".join(parts[2:]), _int(parts[1], 0)) or self._badtap()
         if kind == "l":
             return self.services_grid(user_id, page=_int(parts[1], 0) if len(parts) == 2 else 0)
         if kind == "c":

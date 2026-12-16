@@ -915,3 +915,33 @@ def test_admin_panel_shows_total_users(rig):
     assert not any("Customers" == lbl or lbl.startswith("👥 Customers") for lbl in labels)
     assert "a:t" not in datas(panel)
     assert "a:qr" not in datas(panel)
+
+
+def test_all_catalogue_pages_and_search_are_reachable(rig, monkeypatch):
+    ui, router, provider, _ = rig
+    for index in range(35):
+        router.catalog.upsert(ServiceCost(f"item-{index:02}", f"Item {index:02}",
+                                          "test", INR(10), Decimal("0.9")))
+    monkeypatch.setattr(provider, "can_serve", lambda slug: slug != "item-01", raising=False)
+    for first, expected in ((ui.text(USER, "item"), 35), (ui.button(USER, "c:test"), 35),
+                            (ui.button(USER, "l"), 38)):
+        seen = set()
+        page = first
+        assert f"({expected})" in page.text
+        assert "1 unavailable" in page.text
+        for _ in range(3):
+            seen.update(d for d in datas(page) if d.startswith("s:"))
+            assert all(len(d.encode("utf-8")) <= 64 for d in datas(page))
+            nxt = next((d for label, d in all_buttons(page) if "Next" in label), None)
+            if not nxt:
+                break
+            page = ui.button(USER, nxt)
+            prev = next(d for label, d in all_buttons(page) if "Prev" in label)
+            assert ui.button(USER, prev).ok
+        assert len(seen) == expected
+        assert "s:item-01" in seen
+    disabled = ui.text(USER, "item-01")
+    assert any("Unavailable" in label for label, _ in all_buttons(disabled))
+    assert not ui.button(USER, "s:item-01").ok
+    assert not ui.button(OWNER, "s:item-01").ok
+    assert not ui.button(USER, "q:1:").ok

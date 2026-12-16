@@ -465,3 +465,16 @@ def test_http_famgateway_webhook_credit_and_404(rig):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_database_outage_returns_503_without_driver_detail(rig, monkeypatch):
+    server, ledger, _ = rig
+
+    def unavailable():
+        raise ConnectionError("private connection details")
+
+    monkeypatch.setattr(ledger, "verify", unavailable)
+    status, detail = server.readiness()
+    assert status == 503
+    assert detail["ledger"] == "unavailable"
+    assert "private" not in str(detail)

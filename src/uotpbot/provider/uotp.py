@@ -27,6 +27,7 @@ and the balance prefix at startup.
 from __future__ import annotations
 
 import json
+import logging
 import time
 import urllib.error
 import urllib.parse
@@ -204,14 +205,10 @@ class UotpConfig:
     #: statuses 6/4 were BAD_STATUS by contrast. Configurable in case the
     #: provider names it differently.
     status_resend: str = "3"
-    #: getPrices was observed to require both of these. Their meaning is
-    #: provider-specific and undocumented, so both are settings.
-    #: Tuned against the live endpoint on 2026-09-02: country 0 and 1 pass
-    #: validation (999 returns BAD_COUNTRY); operators "any"/"all"/"0"/"1"
-    #: return BAD_OPERATOR while 2 and 3 get through to the backend (which
-    #: was down, so operator ids' meaning is still unconfirmed).
-    prices_country: str = "0"
+    #: India, matching the bundled price export and refresh script.
+    prices_country: str = "22"
     prices_operator: str = "2"
+    prices_operators: tuple[str, ...] = ()
     #: Maps this bot's service slug to the provider's. Union stock table and
     #: operator preferences land in ``handler_vocab.json`` (regenerate with
     #: scripts/refresh_handler_vocab.py); an explicit map overrides it.
@@ -260,6 +257,7 @@ class UotpProvider:
         # handler codes exist (cats pre-validate getNumber with BAD_SERVICE)
         # and which operator ids carry stock, cheapest first. Lives in the
         # package so the bot boots with zero extra network calls.
+        self._price_operators: tuple[str, ...] = ()
         self._handler_map: dict[str, str] = {}
         self._handler_ops: dict[str, list[str]] = {}
         try:
@@ -267,12 +265,13 @@ class UotpProvider:
             from pathlib import Path as _Path
             vocab = _json.loads((_Path(__file__).resolve().parent.parent
                                  / "data" / "handler_vocab.json").read_text())
+            self._price_operators = tuple(str(x) for x in vocab.get("operators", ()))
             self._handler_map = {k.lower(): v for k, v in vocab.get("map", {}).items()}
             self._handler_ops = {
                 k.lower(): [str(o) for o in v] for k, v in vocab.get("op_order", {}).items()
             }
-        except Exception:  # pragma: no cover - defensive: map-less = try raw slugs
-            pass
+        except (OSError, ValueError, TypeError, AttributeError):
+            logging.getLogger(__name__).warning("catalogue: service metadata unavailable")
         for k, v in self.config.service_map.items():
             self._handler_map[str(k).lower()] = str(v)
 
@@ -296,7 +295,8 @@ class UotpProvider:
         return service if service in self._handler_ops else None
 
     # -- transport -------------------------------------------------------
-    def _call(self, action: str, **params: Any) -> str:
+    def _call(self, action: str, *, _price_timeout: Optional[float] = None,
+              **params: Any) -> str:
         """Issue one GET and return the raw response text."""
         c = self.config
         query: dict[str, str] = {c.action_param: action, c.key_param: c.api_key}
@@ -311,12 +311,14 @@ class UotpProvider:
         attempt = 0
         while True:
             try:
-                with self._opener.urlopen(req, timeout=c.timeout) as resp:
+                with self._opener.urlopen(req, timeout=_price_timeout or c.timeout) as resp:
                     return resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
                 raise self._map_http_error(exc.code, body) from None
             except (urllib.error.URLError, TimeoutError) as exc:
+                if _price_timeout is not None:
+                    raise ServiceUnavailable("price request failed") from None
                 attempt += 1
                 reason = getattr(exc, "reason", exc)
                 if attempt > c.max_retries:
@@ -406,55 +408,102 @@ class UotpProvider:
             raise ProviderError(f"amount {token!r} is not finite (raw {raw!r})")
         return quantize_money(value / self.config.balance_divisor)
 
-    def get_prices(self) -> Mapping[str, Money]:
-        """Live prices. ``getPrices`` in this family returns JSON, not colon text.
+    def get_catalog_prices(self) -> Mapping[str, Money]:
+        """Combine read-only price feeds without changing order routing.
 
-        The live endpoint rejects a bare call with ``BAD_COUNTRY`` and one with
-        only a country with ``BAD_OPERATOR``, so both are sent. Handles both
-        response shapes: a JSON object keyed by service, and a
-        ``{service: {country: price}}`` nest. Anything unparseable is skipped
-        rather than raising, so one odd entry cannot blind the whole book.
+        Keep partial results if an operator is unavailable. Bound the time
+        spent on discovery and never retry a rejected key or a rate limit.
         """
-        c = self.config
-        text = self._call(
-            c.action_prices, country=c.prices_country, operator=c.prices_operator
+        ops = (self.config.prices_operators or self._price_operators
+               or (self.config.prices_operator,))
+        deadline = time.monotonic() + 15
+        merged: dict[str, Money] = {}
+        failed = 0
+        for op in dict.fromkeys(ops):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                prices = self.get_prices(operator=op, timeout=min(
+                    self.config.timeout, 4.0, remaining
+                ))
+            except AuthError:
+                raise
+            except ProviderError as exc:
+                failed += 1
+                if "BAD_OPERATOR" in str(exc):
+                    continue
+                if "BAD_COUNTRY" in str(exc) or "HTTP 429" in str(exc):
+                    break
+                if isinstance(exc, ServiceUnavailable) and failed >= 2:
+                    break
+                continue
+            for code, value in prices.items():
+                key = code.lower()
+                if key not in merged or value < merged[key]:
+                    merged[key] = value
+        logging.getLogger(__name__).info(
+            "catalogue: %d unique live prices, %d operator errors", len(merged), failed
         )
-        stripped = text.lstrip()
-        # Only attempt JSON when the body actually looks like JSON. Anything
-        # else is colon-text -- which includes bare error tokens like
-        # ERROR_KEY that contain no colon at all.
-        if not stripped.startswith(("{", "[")):
+        if not merged and failed:
+            raise ServiceUnavailable("no usable price feeds; check country and operators")
+        return merged
+
+    def get_prices(self, *, operator: Optional[str] = None,
+                   timeout: Optional[float] = None) -> Mapping[str, Money]:
+        """Parse one price feed. UOTP returns rows, legacy feeds return maps."""
+        c = self.config
+        text = self._call(c.action_prices, country=c.prices_country,
+                          operator=operator or c.prices_operator, _price_timeout=timeout)
+        if not text.lstrip().startswith(("{", "[")):
             parsed = parse_response(text)
             if parsed.is_error:
-                raise self._error_for(parsed, self.config.action_prices)
+                raise self._error_for(parsed, c.action_prices)
             return {}
         try:
             payload = json.loads(text)
         except json.JSONDecodeError:
-            raise ProviderError(f"getPrices returned invalid JSON: {text[:200]!r}")
+            raise ProviderError("getPrices returned invalid JSON") from None
+        if isinstance(payload, Mapping) and isinstance(payload.get("data"), (list, dict)):
+            payload = payload["data"]
+        if isinstance(payload, list):
+            entries = (
+                (row.get("servicecode") or row.get("code") or row.get("service"), row)
+                for row in payload if isinstance(row, Mapping)
+            )
+        else:
+            entries = payload.items()
         out: dict[str, Money] = {}
-        if isinstance(payload, Mapping):
-            for service, value in payload.items():
-                price = self._extract_price(value)
-                if price is not None:
-                    out[str(service)] = price
+        for raw_code, value in entries:
+            if not isinstance(raw_code, str):
+                continue
+            code = raw_code.strip()
+            # Service slugs travel in colon-delimited Telegram callbacks.
+            if (not code or ":" in code or not code.isprintable()
+                    or len(code.lower().encode("utf-8")) > 54):
+                continue
+            price = self._extract_price(value)
+            if price is not None and (code not in out or price < out[code]):
+                out[code] = price
         return out
 
     @staticmethod
     def _extract_price(value: Any) -> Optional[Money]:
-        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            try:
-                return quantize_money(Decimal(str(value)))
-            except (InvalidOperation, ValueError):
-                return None
         if isinstance(value, Mapping):
             for key in ("price", "cost", "all"):
                 if key in value:
                     nested = value[key]
                     if isinstance(nested, Mapping):
-                        costs = [v for v in nested.values() if isinstance(v, (int, float))]
-                        return quantize_money(Decimal(str(min(costs)))) if costs else None
+                        prices = (UotpProvider._extract_price(v) for v in nested.values())
+                        return min((p for p in prices if p is not None), default=None)
                     return UotpProvider._extract_price(nested)
+            return None
+        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+            try:
+                price = quantize_money(Decimal(str(value)))
+                return price if price.paise > 0 else None
+            except (ArithmeticError, ValueError):
+                return None
         return None
 
     # handler_api accepts numeric country ids only ("22" is India); the

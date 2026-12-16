@@ -240,11 +240,14 @@ def from_environment(env_file: Optional[Path | str] = None) -> Settings:
         status_complete=_get("UOTP_STATUS_COMPLETE", "6"),
         status_cancel=_get("UOTP_STATUS_CANCEL", "8"),
         status_resend=_get("UOTP_STATUS_RESEND", "3"),
-        prices_country=_get("UOTP_PRICES_COUNTRY", "0"),
-        # Numeric operator id, verified live: "any"/"0" are rejected with
-        # BAD_OPERATOR, ids >= 2 pass validation (the provider then answered
-        # NO_CONNECTION -- its own backend, not our parameters).
+        prices_country=_get("UOTP_PRICES_COUNTRY", "22"),
         prices_operator=_get("UOTP_PRICES_OPERATOR", "2"),
+        # Respect an explicit single-operator override on existing deployments.
+        prices_operators=tuple(dict.fromkeys(
+            op.strip() for op in _get(
+                "UOTP_PRICES_OPERATORS", _get("UOTP_PRICES_OPERATOR", "")
+            ).split(",") if op.strip()
+        )),
         service_map=_parse_service_map(_get("UOTP_SERVICE_MAP", "")),
         balance_divisor=_decimal("UOTP_BALANCE_DIVISOR", "1"),
         timeout=float(_get("UOTP_TIMEOUT", "30")),

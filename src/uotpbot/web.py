@@ -201,6 +201,11 @@ class HealthServer:
         except LedgerError:
             ok = False
             detail["ledger"] = "unbalanced"
+        except Exception:
+            # A disconnected database is a readiness failure. Never return
+            # the exception text on this public endpoint.
+            ok = False
+            detail["ledger"] = "unavailable"
 
         health = self.subbot_health()
         if health is not None:

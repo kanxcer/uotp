@@ -70,15 +70,17 @@ def _enrich_catalog(catalog, provider) -> None:
             log.info("catalogue: added %s missing services from handler vocab", n)
     except Exception as exc:  # noqa: BLE001
         log.warning("catalogue vocab ingest skipped: %s", exc)
-    get_prices = getattr(provider, "get_prices", None)
+    get_prices = (getattr(provider, "get_catalog_prices", None)
+                  or getattr(provider, "get_prices", None))
     if not callable(get_prices):
         return
     try:
         prices = get_prices() or {}
     except Exception as exc:  # noqa: BLE001 - CSV stays
-        log.warning("catalogue live prices skipped: %s", exc)
+        log.warning("catalogue: live prices skipped (%s), using snapshot", type(exc).__name__)
         return
     if not prices:
+        log.warning("catalogue: empty price feeds, using snapshot")
         return
     aliases: dict[str, str] = {}
     hmap = getattr(provider, "_handler_map", None) or {}
@@ -94,6 +96,32 @@ def _enrich_catalog(catalog, provider) -> None:
         log.warning("catalogue live price merge failed: %s", exc)
 
 
+def _open_ledger(settings: Settings):
+    """Retry only database initialization, never an order or a wallet write."""
+    if not settings.database_url:
+        return make_ledger(settings)
+    from .pgstore import _import_psycopg
+
+    psycopg = _import_psycopg()
+    for delay in (2, 5, 10, 20, 40, None):
+        try:
+            return make_ledger(settings)
+        except psycopg.OperationalError as exc:
+            # A driver error can include the DSN, project ref and IPs.
+            reason = str(exc).lower()
+            hint = "Check the database host and availability."
+            if "tenant/user" in reason or "tenant or user" in reason:
+                hint = ("Supabase pooler cannot find the project. Check project "
+                        "status and the session pooler host and user in DATABASE_URL.")
+            if "password authentication failed" in reason:
+                hint = "Check the database credentials in DATABASE_URL."
+                delay = None
+            if delay is None:
+                raise RuntimeError("Database unavailable. " + hint) from None
+            log.warning("Database unavailable. %s Retrying in %ds.", hint, delay)
+            time.sleep(delay)
+
+
 def _build(settings: Settings):
     """Wire up catalogue, provider, ledger, pricer and engine."""
     from .catalog import load_catalog
@@ -102,7 +130,8 @@ def _build(settings: Settings):
     catalog = load_catalog(Path(settings.prices_path) if settings.prices_path else None)
     provider = UotpProvider(settings.uotp)
     _enrich_catalog(catalog, provider)
-    ledger = make_ledger(settings)
+    log.info("catalogue: %d entries including bundled data", len(catalog))
+    ledger = _open_ledger(settings)
     if not settings.database_url:
         # With Postgres the durability story is the database's, not the disk's.
         _warn_if_ephemeral(settings.ledger_path)
@@ -521,22 +550,7 @@ def _serve(settings: Settings) -> int:
             log.info("sub-bot %s poller started", bot.id)
 
         main_router.on_bot_created = _on_created
-        # One-shot: 17 clone pollers were taking the process down. Drop the
-        # 9 newest clones *before* start_all so this boot never launches them.
-        try:
-            from .wallets import claim_kv
-            from .whitelabel import delete_newest_clones
-            if claim_kv(wallets, "trim_newest_clones_v1"):
-                gone = delete_newest_clones(
-                    subbots.registry, 9, stop_fn=subbots.manager.stop,
-                )
-                log.info(
-                    "trimmed %d newest clone(s) before start: %s",
-                    len(gone),
-                    ",".join(getattr(b, "bot_username", "") or b.id[:8] for b in gone) or "-",
-                )
-        except Exception:  # noqa: BLE001 - never block serve
-            log.exception("clone trim at boot failed")
+        # Never delete registered clones during startup or database recovery.
         started = subbots.manager.start_all()
         log.info("white-label: %d sub-bot(s) registered, started %d",
                  subbots.registry.count(), len(started))
@@ -548,17 +562,6 @@ def _serve(settings: Settings) -> int:
             log.error(
                 "sub-bot pollers are not running: %s", subbots.manager.errors()
             )
-            try:
-                from .whitelabel import prune_dead_clones
-                gone = prune_dead_clones(
-                    subbots.registry,
-                    errors=subbots.manager.errors(),
-                    stop_fn=subbots.manager.stop,
-                )
-                if gone:
-                    log.info("removed %d dead clone(s) at boot", len(gone))
-            except Exception:  # noqa: BLE001 - never block serve
-                log.exception("boot prune of dead clones failed")
         log.info("white-label: %d of %d sub-bot poller(s) alive", len(live), len(started))
 
     from .bot.telegram import telegram_loop_age
@@ -915,7 +918,7 @@ def _check(settings: Settings) -> int:
         # it separates "your parameters are wrong" from "their backend is
         # down" -- exactly the distinction that decides whether to fund the
         # wallet or wait for the provider.
-        get_prices = getattr(provider, "get_prices", None)
+        get_prices = getattr(provider, "get_catalog_prices", None)
         if callable(get_prices):
             try:
                 prices = get_prices()

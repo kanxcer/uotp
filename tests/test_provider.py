@@ -590,7 +590,7 @@ def test_prices_country_and_operator_are_actually_sent():
     p, opener = make("NO_CONNECTION")
     with pytest.raises(ServiceUnavailable):
         p.get_prices()
-    assert "country=0" in opener.calls[0]["url"]
+    assert "country=22" in opener.calls[0]["url"]
     assert "operator=2" in opener.calls[0]["url"]
 
 

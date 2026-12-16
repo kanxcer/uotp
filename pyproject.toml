@@ -24,7 +24,7 @@ uotpbot = "uotpbot.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-uotpbot = ["data/*.csv"]
+uotpbot = ["data/*.csv", "data/handler_vocab.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
