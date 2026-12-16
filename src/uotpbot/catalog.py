@@ -181,6 +181,7 @@ class Catalog:
         servers: Optional[Mapping[str, Sequence["ServerOption"]]] = None,
     ) -> None:
         self._services: dict[str, ServiceCost] = {}
+        self._live_prices: set[str] = set()
         for slug, cost in services.items():
             self._services[self._norm(slug)] = cost
         self._packs: list[WalletPack] = sorted(packs, key=lambda p: p.credit.paise)
@@ -317,6 +318,10 @@ class Catalog:
         """Insert or replace a service. Markup is not touched (list_price only)."""
         self._services[self._norm(cost.slug)] = cost
 
+    def has_live_price(self, slug: str) -> bool:
+        """Was this service quoted in the most recent price import?"""
+        return self._norm(slug) in self._live_prices
+
     def apply_live_prices(
         self,
         prices: Mapping[str, Money],
@@ -329,6 +334,7 @@ class Catalog:
         ``{updated, added, skipped}``.
         """
         updated = added = skipped = 0
+        quoted: set[str] = set()
         alias = {str(k).lower(): str(v) for k, v in (aliases or {}).items()}
         for raw_key, price in (prices or {}).items():
             if price is None:
@@ -345,6 +351,10 @@ class Catalog:
             key = str(raw_key).strip()
             slug = alias.get(key.lower()) or alias.get(self._norm(key)) or key
             slug = self._norm(slug)
+            if not slug:
+                skipped += 1
+                continue
+            quoted.add(slug)
             if self.has(slug):
                 old = self.get(slug)
                 if old.list_price.paise == money.paise:
@@ -361,6 +371,7 @@ class Catalog:
                     otp_success_rate=self.fallback_success_rate,
                 ))
                 added += 1
+        self._live_prices = quoted
         return {"updated": updated, "added": added, "skipped": skipped}
 
 

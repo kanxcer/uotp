@@ -945,3 +945,24 @@ def test_all_catalogue_pages_and_search_are_reachable(rig, monkeypatch):
     assert not ui.button(USER, "s:item-01").ok
     assert not ui.button(OWNER, "s:item-01").ok
     assert not ui.button(USER, "q:1:").ok
+
+
+def test_latest_feed_view_is_distinct_from_orders_and_the_snapshot(rig, monkeypatch):
+    ui, router, provider, _ = rig
+    prices = {f"new-{i}": INR(6) for i in range(20)}
+    prices["telegram"] = INR(10)  # unchanged live price is still current
+    router.catalog.apply_live_prices(prices)
+    monkeypatch.setattr(provider, "can_serve", lambda slug: not slug.startswith("new-"),
+                        raising=False)
+    assert "feed:0" in datas(ui.button(USER, "l"))
+    page = ui.button(USER, "feed:0")
+    assert "(21)" in page.text
+    assert "feed:1" in datas(page)
+    assert "s:binance" not in datas(page)
+    assert "s:telegram" in datas(ui.button(USER, "feed:1"))
+    card = ui.button(USER, "s:new-0")
+    assert "Estimated price" in card.text
+    assert not card.ok and not any(cb.startswith("y:") for cb in datas(card))
+    router.catalog.apply_live_prices({"telegram": INR(10)})
+    assert not router.catalog.has_live_price("new-0")
+    assert router.catalog.has("new-0")

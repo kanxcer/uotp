@@ -1672,7 +1672,7 @@ class MenuUI:
 
     def services_grid(
         self, user_id: str, category: Optional[str] = None, page: int = 0,
-        *, query: str = "",
+        *, query: str = "", quoted_only: bool = False,
     ) -> Reply:
         """Paginated tap-grid, price printed on each button.
 
@@ -1684,6 +1684,7 @@ class MenuUI:
         all_services = [
             s for s in self.catalog.services()
             if (category is None or s.category == category)
+            and (not quoted_only or self.catalog.has_live_price(s.slug))
             and (not query or query in s.slug.lower() or query in s.name.lower())
         ]
         if not all_services:
@@ -1695,7 +1696,7 @@ class MenuUI:
                 rows=((("🛒 Browse", "l"),),),
             )
         # A published price is not a guarantee that the order API supports
-        # that service. Keep those entries discoverable but never quote them.
+        # that service. Separate estimates from the actionable options.
         serve = getattr(self.router.engine.provider, "can_serve", None)
         unavailable = {s.slug for s in all_services if callable(serve) and not serve(s.slug)}
         if query:
@@ -1706,15 +1707,19 @@ class MenuUI:
         page = max(0, min(page, pages - 1))
         window = all_services[page * self._PAGE: (page + 1) * self._PAGE]
         rows: list[tuple[tuple[str, str], ...]] = []
+        def label(s):
+            if s.slug in unavailable:
+                if self.catalog.has_live_price(s.slug):
+                    return f"⏸ {s.name} · ~{self.pricer.price(s).gross_price}"
+                return f"⏸ {s.name} · Unavailable"
+            return f"{_emoji(s.slug)} {s.name} · {self.pricer.price(s).gross_price}"
+
         for i in range(0, len(window), 2):
-            rows.append(tuple(
-                (f"⏸ {s.name} · Unavailable" if s.slug in unavailable else
-                 f"{_emoji(s.slug)} {s.name} · {self.pricer.price(s).gross_price}",
-                 f"s:{s.slug}")
-                for s in window[i:i + 2]
-            ))
+            rows.append(tuple((label(s), f"s:{s.slug}") for s in window[i:i + 2]))
 
         def page_data(index: int) -> str:
+            if quoted_only:
+                return f"feed:{index}"
             if query:
                 return f"q:{index}:{query}"
             return f"c:{category}:{index}" if category else f"l:{index}"
@@ -1727,18 +1732,21 @@ class MenuUI:
             nav.append(("Next ▶️", page_data(page + 1)))
         if pages > 1:
             rows.append(tuple(nav))
-        if not query and category is None and page == 0:
+        if not quoted_only and not query and category is None and page == 0:
+            quoted = sum(self.catalog.has_live_price(s.slug) for s in all_services)
+            if quoted:
+                rows.append(((f"📋 Latest provider prices ({quoted})", "feed:0"),))
             cats = sorted({s.category for s in self.catalog.services()})
             for i in range(0, len(cats), 4):
                 rows.append(tuple(
                     (f"{_CATEGORY_EMOJI.get(c, '📦')} {c}", f"c:{c}")
                     for c in cats[i:i + 4]
                 ))
-        if query or category:
+        if query or category or quoted_only:
             rows.append((("🛒 All services", "l"), ("🏠 Menu", "m")))
         else:
             rows.append((("🏠 Menu", "m"),))
-        title = "🛒 All services"
+        title = "📋 Latest provider prices" if quoted_only else "🛒 All services"
         if query:
             title = f"🔍 “{query}”"
         elif category:
@@ -1746,6 +1754,7 @@ class MenuUI:
         summary = f"{title} ({len(all_services)})"
         if unavailable:
             summary += f" · {len(unavailable)} unavailable"
+            summary += "\n⏸ Unavailable to order. ~ marks an estimated price."
         return Reply(
             f"{summary}\n\nType a name to search or tap a service for details.",
             rows=tuple(rows),
@@ -1771,6 +1780,14 @@ class MenuUI:
 
         serve = getattr(self.router.engine.provider, "can_serve", None)
         if callable(serve) and not serve(slug):
+            if self.catalog.has_live_price(slug):
+                return Reply(
+                    f"{cost.name} · Estimated price {self.pricer.price(cost).gross_price}\n"
+                    "The supplier lists a price, but availability is unconfirmed. "
+                    "Ordering is disabled for this service.",
+                    ok=False,
+                    rows=((("📋 Latest prices", "feed:0"), ("🛒 All services", "l")),),
+                )
             return Reply(
                 f"😔 {cost.name} numbers are temporarily unavailable from our "
                 "supplier — this one isn't listed as buyable, so you never pay "
@@ -4101,6 +4118,8 @@ class MenuUI:
                 Reply(f"⭐ {name} {tiny} your favourites.", rows=((("⭐ Favourites", "fav"),),)),
                 back_data="fav", back_label="⭐ Favourites",
             )
+        if kind == "feed" and len(parts) == 2:
+            return self.services_grid(user_id, page=_int(parts[1], 0), quoted_only=True)
         if kind == "q" and len(parts) >= 3:
             return self.search(user_id, ":".join(parts[2:]), _int(parts[1], 0)) or self._badtap()
         if kind == "l":
